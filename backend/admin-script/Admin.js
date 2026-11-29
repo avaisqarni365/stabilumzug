@@ -32,41 +32,46 @@ function startPage_(p) {
 /* ---------- login ---------- */
 var SESSION_TTL = 21600, LOCK_TRIES = 5, LOCK_SECONDS = 900;
 var CURRENT_ = null;   // the logged-in user of this call, set by api()
+var TEAM_API = ['api_bootstrap', 'api_jobs', 'api_jobSave'];   // all a crew login (Rolle = Team) may call
 
 /* login(username, password) → {ok, token, name} or {ok: false, error}. Same answer for unknown user and wrong password. */
 function login(user, pass) {
   var u = String(user || '').trim().toLowerCase().slice(0, 60), cache = CacheService.getScriptCache(), key = 'admfail_' + u;
+  var sh = usersSheet_(), n = sh.getLastRow(), c = function (k) { return USER_COLS.indexOf(k); };
+  var rows = n > 1 ? sh.getRange(2, 1, n - 1, USER_COLS.length).getValues() : [], hit = -1;
+  for (var i = 0; i < rows.length; i++) if (String(rows[i][c('Benutzername')]).trim().toLowerCase() === u && u) { hit = i; break; }
+  // Site-wide brake: after more than 30 failed logins in 15 minutes, unknown user names are refused at once and
+  // wrong passwords answer "locked". A real user with the right password still gets in, so nobody on the internet
+  // can lock the whole team out by trying random names.
+  var brake = Number(cache.get('admfail_all') || 0) > 30;
+  if (hit < 0 && brake) { Utilities.sleep(600); return {ok: false, error: 'locked'}; }
   // count the attempt before checking the password, under a lock: parallel requests cannot get more than LOCK_TRIES guesses
   var lock = LockService.getScriptLock(), fails;
   lock.waitLock(10000);
   try {
     fails = Number(cache.get(key) || 0);
-    // site-wide brake: more than 30 failed logins in 15 minutes (any user names) pauses all logins for a while
-    if (fails >= LOCK_TRIES || Number(cache.get('admfail_all') || 0) > 30) return {ok: false, error: 'locked'};
+    if (fails >= LOCK_TRIES) return {ok: false, error: 'locked'};
     cache.put(key, String(fails + 1), LOCK_SECONDS);
   } finally { lock.releaseLock(); }
-  var sh = usersSheet_(), n = sh.getLastRow(), c = function (k) { return USER_COLS.indexOf(k); };
-  var rows = n > 1 ? sh.getRange(2, 1, n - 1, USER_COLS.length).getValues() : [], hit = -1;
-  for (var i = 0; i < rows.length; i++) if (String(rows[i][c('Benutzername')]).trim().toLowerCase() === u && u) { hit = i; break; }
-  var ok = false, name = '', row = hit + 2;
+  var ok = false, name = '', role = 'office', row = hit + 2;
   if (hit >= 0 && /^(ja|yes|x|1|true)$/i.test(String(rows[hit][c('Aktiv')]).trim())) {
     var r = rows[hit], plain = String(r[c('Neues Passwort')] || '');
     if (plain) {   // first login after the owner typed a password: encrypt it now
       var err = setUserPw_(sh, row, plain);
       if (!err) r = sh.getRange(row, 1, 1, USER_COLS.length).getValues()[0];
     }
-    if (r[c('Passwort (verschlüsselt)')] && hashPw_(pass, r[c('Salt')]) === String(r[c('Passwort (verschlüsselt)')])) { ok = true; name = String(r[c('Name')] || r[c('Benutzername')]); }
+    if (r[c('Passwort (verschlüsselt)')] && hashPw_(pass, r[c('Salt')]) === String(r[c('Passwort (verschlüsselt)')])) { ok = true; name = String(r[c('Name')] || r[c('Benutzername')]); role = userRole_(r[c('Rolle')]); }
   }
   if (!ok) {
     cache.put('admfail_all', String(Number(cache.get('admfail_all') || 0) + 1), LOCK_SECONDS);
     Utilities.sleep(600);
-    return {ok: false, error: fails + 1 >= LOCK_TRIES ? 'locked' : 'login'};
+    return {ok: false, error: brake || fails + 1 >= LOCK_TRIES ? 'locked' : 'login'};
   }
   cache.remove(key);
   sh.getRange(row, c('Letzte Anmeldung') + 1).setValue(new Date());
   var token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
-  cache.put('adm_' + token, JSON.stringify({user: u, name: name}), SESSION_TTL);
-  return {ok: true, token: token, name: name};
+  cache.put('adm_' + token, JSON.stringify({user: u, name: name, role: role}), SESSION_TTL);
+  return {ok: true, token: token, name: name, role: role};
 }
 function logout(token) { if (/^[0-9a-f]{64}$/.test(String(token || ''))) CacheService.getScriptCache().remove('adm_' + token); return {ok: true}; }
 
@@ -75,18 +80,24 @@ function api(token, fn, args) {
   var t = String(token || ''), cache = CacheService.getScriptCache(), raw = /^[0-9a-f]{64}$/.test(t) ? cache.get('adm_' + t) : null;
   if (!raw) throw new Error('LOGIN');
   var s = JSON.parse(raw);
-  // the user may have been removed or set inactive in the sheet since the login (checked at most once a minute)
-  if (!cache.get('admok_' + s.user)) {
+  // the user may have been removed, set inactive or given another role since the login (checked at most once a minute)
+  var known = cache.get('admok_' + s.user);
+  if (!known) {
     var sh = usersSheet_(), n = sh.getLastRow(), still = false, c = function (k) { return USER_COLS.indexOf(k); };
     if (n > 1) sh.getRange(2, 1, n - 1, USER_COLS.length).getValues().forEach(function (r) {
-      if (String(r[c('Benutzername')]).trim().toLowerCase() === s.user && /^(ja|yes|x|1|true)$/i.test(String(r[c('Aktiv')]).trim())) still = true;
+      if (String(r[c('Benutzername')]).trim().toLowerCase() === s.user && /^(ja|yes|x|1|true)$/i.test(String(r[c('Aktiv')]).trim())) { still = true; known = userRole_(r[c('Rolle')]); }
     });
     if (!still) { cache.remove('adm_' + t); throw new Error('LOGIN'); }
-    cache.put('admok_' + s.user, '1', 60);
+    cache.put('admok_' + s.user, known, 60);
   }
+  if (known === 'team' || known === 'office') s.role = known;   // older cache entries held '1'
+  s.role = s.role === 'team' ? 'team' : 'office';
+  raw = JSON.stringify(s);
   cache.put('adm_' + t, raw, SESSION_TTL);   // sliding: 6 hours after the last action
   var name = String(fn || '');
   if (!/^api_[A-Za-z]+$/.test(name) || typeof globalThis[name + '_'] !== 'function') throw new Error('Unbekannte Aktion.');
+  // crew logins (Rolle = Team) reach only their job list: no customer list, prices, invoices, bank details or publishing
+  if (s.role === 'team' && TEAM_API.indexOf(name) < 0) throw new Error('Keine Berechtigung für diese Aktion.');
   CURRENT_ = s;
   try { return globalThis[name + '_'].apply(null, Array.isArray(args) ? args : []); } finally { CURRENT_ = null; }
 }
@@ -134,8 +145,9 @@ function allLeads_() {
 
 function api_bootstrap_() {
   var email = guard_();
+  if (CURRENT_.role === 'team') return {me: email, role: 'team', statuses: STATUS, leads: [], sheetUrl: '', portal: false, routes: null};
   ensureLeadHeader_();
-  return {me: email, statuses: STATUS, leads: allLeads_(), sheetUrl: ss_().getUrl(), portal: typeof PORTAL_URL !== 'undefined' && !!PORTAL_URL, routes: routeStats_()};
+  return {me: email, role: 'office', statuses: STATUS, leads: allLeads_(), sheetUrl: ss_().getUrl(), portal: typeof PORTAL_URL !== 'undefined' && !!PORTAL_URL, routes: routeStats_()};
 }
 
 /* Route checks on the website (Strecken tab): how many people calculated their move, and from/to where. */

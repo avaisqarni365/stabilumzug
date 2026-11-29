@@ -14,7 +14,9 @@ var TAB = {
 };
 /* Admin users (login with username and password). The owner adds a row and types a password into "Neues Passwort";
    it is stored only as a salted hash (column E/F) and the plain cell is cleared – on edit or at the first login. */
-var USER_COLS = ['Benutzername', 'Name', 'Aktiv', 'Neues Passwort', 'Passwort (verschlüsselt)', 'Salt', 'Letzte Anmeldung'];
+var USER_COLS = ['Benutzername', 'Name', 'Aktiv', 'Neues Passwort', 'Passwort (verschlüsselt)', 'Salt', 'Letzte Anmeldung', 'Rolle'];
+/* Rolle "Team": a crew phone login that only sees the Einsätze. Empty or anything else: office (everything). */
+function userRole_(v) { return /^(team|crew|mitarbeiter)$/i.test(String(v || '').trim()) ? 'team' : 'office'; }
 var PW_MIN = 8;
 var DEFAULT_SITE = 'https://www.stabilumzug.de';   // first catalogue is read from here unless SITE_URL or GITHUB_REPO is set
 var STATUS = ['Neu', 'In Arbeit', 'Angebot raus', 'Gebucht', 'Erledigt', 'Verloren'];
@@ -160,7 +162,11 @@ function usersSheet_() {
     sh.getRange(1, 1, 1, USER_COLS.length).setValues([USER_COLS]).setFontWeight('bold').setBackground('#17304f').setFontColor('#ffffff');
     sh.setFrozenRows(1);
     sh.getRange(1, USER_COLS.length + 2).setValue('Neuer Benutzer: Benutzername, Name, Aktiv = ja und ein Passwort (mind. ' + PW_MIN + ' Zeichen) unter „Neues Passwort“ eintragen. ' +
-      'Es wird sofort verschlüsselt und die Zelle geleert. Löschen: Zeile löschen oder Aktiv = nein. Passwort ändern: neues Passwort eintragen.');
+      'Es wird sofort verschlüsselt und die Zelle geleert. Löschen: Zeile löschen oder Aktiv = nein. Passwort ändern: neues Passwort eintragen. ' +
+      'Rolle = Team: nur die Einsätze (Handy der Mitarbeiter); leer = Büro (alles).');
+  } else if (!sh.getRange(1, USER_COLS.length).getValue()) {
+    // sheets made before the role column: add its header; existing users stay office users
+    sh.getRange(1, USER_COLS.length).setValue('Rolle').setFontWeight('bold').setBackground('#17304f').setFontColor('#ffffff');
   }
   return sh;
 }
@@ -432,12 +438,15 @@ function apptMails_(a, kind, note) {
       (en ? '\n\nThe updated calendar file is attached.' : '\n\nDie aktualisierte Kalenderdatei ist angehängt.') + sign;
   }
   try {
-    if (kind === 'booked' && typeof mailOk_ === 'function' && !mailOk_(a.email)) throw new Error('mail limit ' + a.nr);   // website bookings only
-    var mail = {to: a.email, subject: subject, body: body, name: 'Stabil Umzug'};
-    if (file) mail.attachments = [file];
     var office = String(config_('notify_email') || Session.getEffectiveUser().getEmail() || '');
-    if (office) mail.replyTo = office;
-    MailApp.sendEmail(mail);
+    // website bookings only: the visitor-mail limit skips the customer mail, never the calendar entry or the office mail
+    if (kind === 'booked' && typeof mailOk_ === 'function' && !mailOk_(a.email)) console.warn('mail limit, no customer mail for ' + a.nr);
+    else {
+      var mail = {to: a.email, subject: subject, body: body, name: 'Stabil Umzug'};
+      if (file) mail.attachments = [file];
+      if (office) mail.replyTo = office;
+      try { MailApp.sendEmail(mail); } catch (err) { console.error(err); }
+    }
     if (kind === 'booked') {
       apptCalendarSync_(a);
     }
@@ -458,7 +467,7 @@ function apptCalendarSync_(a) {
     var start = new Date(a.date + 'T' + a.time + ':00');
     if (isNaN(start.getTime())) return '';
     var end = new Date(start.getTime() + (Number(a.min) || 30) * 60000);
-    var T = APPT_TYPES[a.type] || {de: a.type, en: a.type};
+    var T = APPT_TYPES[a.type] || {de: a.type, en: a.type}, meetLink = a.meetUrl || '';
     var where = a.type === 'visit' ? (a.address || 'Kundenadresse') : (a.type === 'video' ? 'Google Meet / WhatsApp Video' : 'Telefon: ' + a.phone);
     var desc = [
       'Termin: ' + T.de + ' (' + (a.min || 30) + ' min)',

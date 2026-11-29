@@ -72,7 +72,15 @@ Family's phone (static site)  ── POST lead / route / draft ──▶  Apps S
 - **Same numbers everywhere:** the script estimates with `Estimator.js`, the same code the planner runs. After changing
   `assets/js/estimator.js`, run the build and paste the new `apps-script/Estimator.js` into the script, then deploy a new version.
 - **Protection:** requests must come with consent, a name and a phone or e-mail; a hidden field and a minimum fill-in time stop simple bots;
-  at most 60 calls per minute; payloads over 100 KB are refused; text that would start a formula is neutralised.
+  payloads over 100 KB are refused; text that would start a formula is neutralised.
+- **Limits (all visitors together – Apps Script does not see IP addresses):** each kind of call has its own pool, so a flood of
+  one cheap action cannot block requests: requests/acceptance 20 a minute and 300 a day, bookings 10/60, drafts/photos/resend 20/400,
+  route 30 a minute, chat 10 a minute, GET calls 60 a minute. Maps lookups share a budget of 800 a day; Gemini answers 200 a day
+  (script property `GEMINI_DAY`), after that the built-in answers. Mails to addresses a visitor typed: 5 per address and 40 in total a
+  day, and never the last 25 of the daily mail quota (kept for the office notifications).
+- **Admin roles:** column "Rolle" in the Benutzer tab. `Team` = crew phone login: only the Einsätze list and saving actual values,
+  no customer list, prices, invoices, bank details or publishing. Empty = office (everything). Many failed logins with unknown
+  names no longer lock out real users: the right password still works.
 - **Quotas (consumer / Workspace Individual account):** e-mails and Maps lookups have daily limits that are far above the expected
   request volume. Route results are cached for 6 hours.
 - **Data protection:** the sheet holds personal data. Keep the sheet private (do not share by link), give office staff access by

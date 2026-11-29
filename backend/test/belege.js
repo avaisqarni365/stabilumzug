@@ -229,6 +229,14 @@ console.log('ok planner conversion: plan saved and converted directly to offer d
   const rep = JSON.parse(JSON.stringify(ctx.api_jobReport_()));
   const x = rep.rows.find(y => y.id === id);
   assert.strictEqual(x.planManHours + ' ' + x.manHours + ' ' + x.dev, '18 19.5 8.3', 'plan 3 × 6 h vs. 19.5 h actual');
-  console.log('ok crew app: job list, actual values, finish, report', rep.avgDev + ' %'); }
+  // a crew login (Rolle = Team) reaches the job list and saving through api(), but not the report or the invoices
+  const us = ctx.usersSheet_(); us.appendRow(['handy', 'Team Handy', 'ja', 'geheim123', '', '', '', 'Team']);
+  const cl = ctx.login('handy', 'geheim123'); assert(cl.ok && cl.role === 'team');
+  assert(JSON.parse(JSON.stringify(ctx.api(cl.token, 'api_jobs', []))).jobs.some(y => y.id === id), 'crew sees the jobs');
+  assert.throws(() => ctx.api(cl.token, 'api_jobReport', []), /Keine Berechtigung/, 'no report with prices for the crew');
+  assert.throws(() => ctx.api(cl.token, 'api_companySave', [{}]), /Keine Berechtigung/, 'no bank details for the crew');
+  assert.throws(() => ctx.api(cl.token, 'api_docSend', []), /Keine Berechtigung/, 'no invoice mails for the crew');
+  ctx.CURRENT_ = {user: 'office', name: 'office@test'};
+  console.log('ok crew app: job list, actual values, finish, report', rep.avgDev + ' %', '| crew login limited to the jobs'); }
 
 console.log('ALL OK');

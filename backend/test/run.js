@@ -159,8 +159,11 @@ console.log('ok admin users: password encrypted on entry, too short ones refused
 for (let i = 0; i < 70; i++) post({action: 'route', from: 'Essen Hbf', to: 'Bochum Hbf'});
 console.log('ok rate limit:', post({action: 'route', from: 'a b c d', to: 'e f g h'}).error);
 // forms have their own limit, page views theirs: a busy page cannot block the request form
-ctx.RATE.write = 2; ctx.RATE.hit = 100000;
-const minuteKey = 'rl_write_' + Math.floor(Date.now() / 60000); ctx.CacheService.getScriptCache().remove(minuteKey);
+ctx.RATE.req = [2, 0]; ctx.RATE.hit = [100000, 0];
+const minuteKey = 'rl_req_' + Math.floor(Date.now() / 60000); ctx.CacheService.getScriptCache().remove(minuteKey);
+// a flood of drafts (or chat) uses its own pool and never blocks requests
+ctx.RATE.misc = [3, 0]; for (let i = 0; i < 10; i++) post({action: 'saveDraft', state: {}});
+assert.strictEqual(post({action: 'saveDraft', state: {}}).error, 'busy', 'draft pool full');
 for (let i = 0; i < 2; i++) post({action: 'quick', consent: true, t: 9000, form: {service: 'moves', name: 'R' + i, phone: '01'}});
 assert.strictEqual(post({action: 'quick', consent: true, t: 9000, form: {service: 'moves', name: 'R3', phone: '01'}}).error, 'busy', 'form limit');
 assert.notStrictEqual(post({action: 'hit', p: '/', s: 'direkt', d: 'Handy', l: 'de', e: 1}).error, 'busy', 'page views have their own limit');
@@ -169,7 +172,18 @@ assert.strictEqual(ctx.doPost({postData: {contents: JSON.stringify({action: 'lea
 // e-mails to a typed-in address: at most 5 a day
 for (let i = 0; i < 5; i++) assert(ctx.mailOk_('fremd@example.de'));
 assert(!ctx.mailOk_('Fremd@Example.de'), 'sixth mail to the same address is refused');
-ctx.RATE.write = 1000;
+// all visitor mails together: at most VISITOR_MAILS_DAY a day, and never the last MAIL_RESERVE of the quota
+{ const dk = 'ml_day_' + ctx.Utilities.formatDate(new Date(), 'Europe/Berlin', 'yyyyMMdd'), c = ctx.CacheService.getScriptCache();
+  c.put(dk, String(ctx.VISITOR_MAILS_DAY), 600); assert(!ctx.mailOk_('neu1@example.de'), 'daily visitor mail cap'); c.remove(dk);
+  const q = ctx.MailApp.getRemainingDailyQuota; ctx.MailApp.getRemainingDailyQuota = () => ctx.MAIL_RESERVE;
+  assert(!ctx.mailOk_('neu2@example.de'), 'quota reserve kept for office mails'); ctx.MailApp.getRemainingDailyQuota = q;
+  assert(ctx.mailOk_('neu3@example.de')); }
+// daily pool cap, GET limit
+{ const c = ctx.CacheService.getScriptCache(), day = ctx.Utilities.formatDate(new Date(), 'Europe/Berlin', 'yyyyMMdd');
+  ctx.RATE.book = [1000, 1]; c.remove('rld_book_' + day); ctx.rateLimit_('book'); assert(!ctx.rateLimit_('book'), 'daily booking cap'); ctx.RATE.book = [1000, 0];
+  ctx.RATE.read = [1, 0]; c.remove('rl_read_' + Math.floor(Date.now() / 60000)); ctx.doGet({parameter: {action: 'health'}});
+  assert.strictEqual(ctx.doGet({parameter: {action: 'health'}}).error, 'busy', 'GET calls are limited too'); ctx.RATE.read = [1000, 0]; }
+ctx.RATE.req = [1000, 0]; ctx.RATE.misc = [1000, 0];
 console.log('ok separate limits, body size per action, daily mail cap per address');
 // 6-month deletion: old requests without order go (with their items), booked ones and ones with a document stay
 { const L = ctx.LEAD_COLS, old = new Date(Date.now() - 200 * 864e5), row = (id, status) => L.map(c => c === 'ID' ? id : c === 'Eingang' ? old : c === 'Status' ? status : '');
