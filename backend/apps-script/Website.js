@@ -52,6 +52,7 @@ function ensureWarm_() {
    The customer may add photos of furniture and items (camera or files). The browser shrinks them and sends them
    right after the request, with the one-time token from that answer. They reach the office as one e-mail with the
    photos attached (no extra Google permission needed); the request row notes how many arrived. */
+var BOOK_PER_CONTACT = 2;
 var PHOTO_MAX = 10, PHOTO_MAX_BYTES = 1500000, PHOTO_MAX_BODY = 14000000, PHOTO_TYPES = {'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp'};
 
 function photoToken_(id) {
@@ -60,22 +61,39 @@ function photoToken_(id) {
   return k;
 }
 
+/* The first bytes of each allowed image type: the browser's claimed type is not trusted. */
+function isImage_(bytes, type) {
+  var b = function (i) { return (bytes[i] + 256) % 256; };   // Apps Script bytes are signed
+  if (!bytes || bytes.length < 12) return false;
+  if (type === 'image/jpeg') return b(0) === 0xFF && b(1) === 0xD8 && b(2) === 0xFF;
+  if (type === 'image/png') return b(0) === 0x89 && b(1) === 0x50 && b(2) === 0x4E && b(3) === 0x47 && b(4) === 0x0D && b(5) === 0x0A;
+  if (type === 'image/webp') return b(0) === 0x52 && b(1) === 0x49 && b(2) === 0x46 && b(3) === 0x46 && b(8) === 0x57 && b(9) === 0x45 && b(10) === 0x42 && b(11) === 0x50;
+  return false;
+}
+
 function photos_(b) {
-  var id = String(b.id || ''), cache = CacheService.getScriptCache(), raw = cache.get('up_' + id), tok = raw ? JSON.parse(raw) : null;
-  if (!/^A-\d+$/.test(id) || !tok || tok.k !== String(b.k || '')) return {ok: false, error: 'token'};
-  var list = Array.isArray(b.images) ? b.images : [];
+  var id = String(b.id || ''), list = Array.isArray(b.images) ? b.images : [];
   if (!list.length) return {ok: false, error: 'empty'};
-  if (tok.n + list.length > PHOTO_MAX) return {ok: false, error: 'too_many'};
   var blobs = [];
   for (var i = 0; i < list.length; i++) {
     var im = list[i] || {}, ext = PHOTO_TYPES[im.type], data = String(im.data || '');
     if (!ext || !data || data.length > PHOTO_MAX_BYTES * 4 / 3 + 4) return {ok: false, error: 'file'};
     var bytes;
     try { bytes = Utilities.base64Decode(data); } catch (err) { return {ok: false, error: 'file'}; }
-    blobs.push(Utilities.newBlob(bytes, im.type, id + '-foto-' + (tok.n + i + 1) + '.' + ext));
+    if (!isImage_(bytes, im.type)) return {ok: false, error: 'file'};   // only real JPEG, PNG or WebP files
+    blobs.push({bytes: bytes, type: im.type, ext: ext});
   }
-  tok.n += blobs.length;
-  cache.put('up_' + id, JSON.stringify(tok), 7200);
+  // check and count under the lock, so parallel uploads cannot get past the limit of PHOTO_MAX photos
+  var cache = CacheService.getScriptCache(), tok, lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var raw = cache.get('up_' + id); tok = raw ? JSON.parse(raw) : null;
+    if (!/^A-\d+$/.test(id) || !tok || tok.k !== String(b.k || '')) return {ok: false, error: 'token'};
+    if (tok.n + blobs.length > PHOTO_MAX) return {ok: false, error: 'too_many'};
+    var first = tok.n;
+    tok.n += blobs.length;
+    cache.put('up_' + id, JSON.stringify(tok), 7200);
+  } finally { lock.releaseLock(); }
+  blobs = blobs.map(function (x, j) { return Utilities.newBlob(x.bytes, x.type, id + '-foto-' + (first + j + 1) + '.' + x.ext); });
 
   var driveFolderUrl = '';
   if (typeof DriveApp !== 'undefined') {
@@ -93,12 +111,16 @@ function photos_(b) {
     } catch (err) { console.error('Drive photo upload error:', err); }
   }
 
-  var note = clip_(b.note, 300), hit = findLead_(id), name = hit ? hit.values[LEAD_COLS.indexOf('Name')] : '';
-  if (hit) {
-    var col = LEAD_COLS.indexOf('Notizen') + 1, old = String(hit.values[col - 1] || '');
-    var driveText = driveFolderUrl ? ' (Google Drive: ' + driveFolderUrl + ')' : '';
-    sheet_(TAB.leads).getRange(hit.row, col).setValue(cell_((old ? old + '\n' : '') + 'Fotos: ' + tok.n + ' per E-Mail erhalten' + (driveFolderUrl ? ' und in Google Drive gespeichert' + driveText : '') + (note ? ' – ' + note : ''), 2000));
-  }
+  var note = clip_(b.note, 300), name = '';
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);   // find the row and write to it in one go: rows may move
+  try {
+    var hit = findLead_(id); name = hit ? hit.values[LEAD_COLS.indexOf('Name')] : '';
+    if (hit) {
+      var col = LEAD_COLS.indexOf('Notizen') + 1, old = String(hit.values[col - 1] || '');
+      var driveText = driveFolderUrl ? ' (Google Drive: ' + driveFolderUrl + ')' : '';
+      sheet_(TAB.leads).getRange(hit.row, col).setValue(cell_((old ? old + '\n' : '') + 'Fotos: ' + tok.n + ' per E-Mail erhalten' + (driveFolderUrl ? ' und in Google Drive gespeichert' + driveText : '') + (note ? ' – ' + note : ''), 2000));
+    }
+  } finally { lock.releaseLock(); }
   var to = config_('notify_email') || Session.getEffectiveUser().getEmail();
   if (to) {
     try {
@@ -218,6 +240,12 @@ function book_(b) {
   if (!name || !phone) return {ok: false, error: 'contact'};
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return {ok: false, error: 'email'};
   if (type === 'visit' && address.length < 5) return {ok: false, error: 'address'};
+  // one person cannot take the whole calendar: at most BOOK_PER_CONTACT upcoming appointments per e-mail or phone number
+  var digits = function (p) { return String(p || '').replace(/\D/g, '').replace(/^(00)?49/, '0'); }, today = Utilities.formatDate(new Date(), 'Europe/Berlin', 'yyyy-MM-dd');
+  var mine = allAppts_().filter(function (x) {
+    return x.status !== 'Abgesagt' && x.date >= today && (x.email.toLowerCase() === email.toLowerCase() || (digits(phone).length >= 6 && digits(x.phone) === digits(phone)));
+  }).length;
+  if (mine >= BOOK_PER_CONTACT) return {ok: false, error: 'limit'};
   var en = b.lang === 'en', src = b.src || {};
   var srcTxt = [src.utm_source, src.utm_medium, src.utm_campaign].filter(Boolean).join(' / ') || src.ref || 'direkt';
   var lock = LockService.getScriptLock(); lock.waitLock(20000);
@@ -239,7 +267,7 @@ function book_(b) {
       message: clip_(b.message, 1000), lead: leadId, lang: en ? 'EN' : 'DE', source: srcTxt};
     set('Notizen', 'Termin ' + a.nr + ': ' + T.de + ' am ' + dayDeLong_(date) + ', ' + time + ' Uhr');
     set('Daten (JSON)', JSON.stringify({appointment: a.nr, src: src}));
-    sheet_(TAB.leads).appendRow(row);
+    leadId = appendLeadUnique_(row); a.lead = leadId;
     var sh = ss_().getSheetByName(TAB.appts) || ensureTab_(TAB.appts, APPT_COLS, [70, 130, 90, 160, 90, 60, 70, 150, 120, 170, 220]);
     sh.appendRow([a.nr, new Date(), a.status, T.de, "'" + date, "'" + time, T.min, cell_(name, 80), cell_(phone, 40), cell_(email, 120), cell_(address),
       cell_(to), cell_(a.message, 1000), leadId, a.lang, cell_(srcTxt, 120), '', '']);

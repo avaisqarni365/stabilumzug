@@ -276,4 +276,37 @@ console.log('ok admin publish: version', pubRes.version, '| items', pubRes.count
   assert.strictEqual(okJc.date + ' ' + okJc.payment, '2037-12-05 payer', 'payer requests: paid by the payer, fixed day kept');
   console.log('ok booking: flexible window, payer, fixed day'); }
 
+// medium fixes: data integrity
+{ ctx.CURRENT_ = {user: 'office', name: 'office@test'};
+  const J = id => JSON.parse(ctx.findLead_(id).values[ctx.JSON_COL - 1]);
+  // the planner keeps what the website and the customer stored (arrival, sent mails, damage reports, contract)
+  const keep = J(planner.id); assert(keep.arrival && keep.mails && keep.damage && keep.contract, Object.keys(keep).join());
+  const p2 = ctx.api_plannerSave_(Object.assign({}, keep, {leadId: planner.id, hvz: false, contact: {name: 'Fam. Yilmaz'}}), 'lead'); assert(p2.ok, JSON.stringify(p2));
+  const after = J(planner.id);
+  ['arrival', 'mails', 'damage', 'contract'].forEach(k => assert.deepStrictEqual(after[k], keep[k], k + ' kept by the planner'));
+  assert.strictEqual(after.hvz, false, 'planner change saved');
+  // an unreadable JSON is never overwritten with {}
+  const row = ctx.findLead_(planner.id).row, sh = ctx.sheet_(ctx.TAB.leads); sh.getRange(row, ctx.JSON_COL).setValue('{"cut":');
+  assert.throws(() => ctx.api_update_(planner.id, {arrival: '09:00'}), /nicht lesbar/); assert.strictEqual(sh.getRange(row, ctx.JSON_COL).getValue(), '{"cut":');
+  sh.getRange(row, ctx.JSON_COL).setValue(JSON.stringify(after));
+  assert.throws(() => ctx.leadJson_({x: 'y'.repeat(ctx.JSON_MAX)}), /zu groß/, 'too large: refused, never cut');
+  // same request number picked by both projects at the same moment: the later row takes a new one
+  const L = ctx.LEAD_COLS, mk = (id, nm) => L.map(c => c === 'ID' ? id : c === 'Eingang' ? new Date(Date.now() + nm.length) : c === 'Name' ? nm : '');
+  const dupId = 'A-' + (Number(String(ctx.nextId_()).slice(2)) + 50);
+  sh.appendRow(mk(dupId, 'Website'));
+  const got = ctx.appendLeadUnique_(mk(dupId, 'Admin-Planer'));
+  assert.notStrictEqual(got, dupId, 'second row renumbered');
+  const ids = sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues().map(r => String(r[0]));
+  assert.strictEqual(ids.filter(x => x === dupId).length, 1); assert.strictEqual(ids.filter(x => x === got).length, 1);
+  // a blank row in Termine does not shift the row numbers of later appointments
+  const ap = ctx.ss_().getSheetByName(ctx.TAB.appts) || ctx.ensureTab_(ctx.TAB.appts, ctx.APPT_COLS, []);
+  ['T-9001', 'T-9002'].forEach(nr => ap.appendRow(ctx.APPT_COLS.map(c => c === 'Nr' ? nr : c === 'Status' ? 'Gebucht' : c === 'Art' ? 'Telefon' : c === 'Datum' ? '2037-11-20' : c === 'Uhrzeit' ? '10:00' : c === 'Name' ? nr : '')));
+  {
+    const before = ctx.allAppts_(), last = before[before.length - 1];
+    ap.getRange(2, 1, 1, ctx.APPT_COLS.length).setValues([ctx.APPT_COLS.map(() => '')]);
+    const now = ctx.allAppts_().find(x => x.nr === last.nr);
+    assert.strictEqual(now.row, last.row, 'row number unchanged');
+    assert.strictEqual(String(ap.getRange(now.row, 1).getValue()), last.nr, 'and points at that appointment');
+  }
+  console.log('ok integrity: planner keeps website data, unreadable JSON untouched, duplicate IDs renumbered, Termine rows stable'); }
 console.log('ALL OK');

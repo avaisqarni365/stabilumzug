@@ -129,6 +129,18 @@ const finNr = ctx.api_docCopy_(r.doc.nr, 'final');
 const fin = ctx.api_doc_(finNr).doc;
 near(fin.deposit, 300); assert.strictEqual(fin.type, 'final');
 console.log('ok deposit invoice ' + r.doc.nr + ', final invoice draft deducts 300 €');
+// a deposit invoice still in draft is not deducted
+{ const dn = ctx.api_docNew_('deposit', LEAD), dd = ctx.api_doc_(dn).doc;
+  dd.lines = [{title: 'Abschlag', detail: '', qty: 1, unit: 'Pausch.', price: 500, vat: 19, disc: 0, labour: false}]; ctx.api_docSave_(dd);
+  near(ctx.api_doc_(ctx.api_docCopy_(r.doc.nr, 'final')).doc.deposit, 300); }
+// a failed PDF does not use up an invoice number
+{ const nx = ctx.api_docNew_('invoice', LEAD), d = ctx.api_doc_(nx).doc, expect = ctx.nextDocNr_('invoice', d.date || ctx.today_());
+  d.lines = [{title: 'Umzug', detail: '', qty: 1, unit: 'Pausch.', price: 100, vat: 19, disc: 0, labour: false}]; d.serviceDate = d.serviceDate || ctx.today_();
+  const pdf = ctx.docPdf_; ctx.docPdf_ = () => { throw new Error('Drive down'); };
+  assert.throws(() => ctx.api_docIssue_(d), /Drive down/);
+  ctx.docPdf_ = pdf;
+  assert.strictEqual(ctx.nextDocNr_('invoice', d.date || ctx.today_()), expect, 'number still free after the failure');
+  console.log('ok invoices: drafts not deducted, no number gap after a failed PDF (' + expect + ' still free)'); }
 
 // --- list for the overview
 const list = ctx.api_docs_().docs;

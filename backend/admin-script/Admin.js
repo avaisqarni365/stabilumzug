@@ -205,21 +205,13 @@ function api_update_(id, patch) {
       audit.appendRow([now, email, TAB.leads, id + ' · ' + fields[k], k === 'notes' ? '(Notiz)' : old, k === 'notes' ? '(Notiz geändert)' : val]);
     });
     if (patch.arrival !== undefined) {   // F11: arrival time of the team, shown to the customer from the day before
-      var arr = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(patch.arrival)) ? String(patch.arrival) : '', jc = leadCol_('Daten (JSON)'), jm = {};
-      try { jm = JSON.parse(hit.values[jc - 1] || '{}'); } catch (e) {}
-      if ((jm.arrival || '') !== arr) {
-        jm.arrival = arr;
-        sh.getRange(hit.row, jc).setValue(JSON.stringify(jm));
-        hit.values[jc - 1] = JSON.stringify(jm);
-        audit.appendRow([now, email, TAB.leads, id + ' · Ankunft Team', '', arr || '(leer)']);
-      }
+      var arr = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(patch.arrival)) ? String(patch.arrival) : '', changed = false;
+      var jm = updateLeadJson_(id, function (m) { if ((m.arrival || '') !== arr) { m.arrival = arr; changed = true; } });
+      if (!jm) throw new Error('Die Daten der Anfrage ' + id + ' sind nicht lesbar – Ankunftszeit nicht gespeichert.');
+      if (changed) audit.appendRow([now, email, TAB.leads, id + ' · Ankunft Team', '', arr || '(leer)']);
     }
     if (patch.handover !== undefined) {
-      var jsonCol = leadCol_('Daten (JSON)');
-      var jsonMeta = {};
-      try { jsonMeta = JSON.parse(hit.values[jsonCol - 1] || '{}'); } catch (e) {}
-      jsonMeta.handover = patch.handover;
-      sh.getRange(hit.row, jsonCol).setValue(JSON.stringify(jsonMeta));
+      if (!updateLeadJson_(id, function (m) { m.handover = patch.handover; })) throw new Error('Die Daten der Anfrage ' + id + ' sind nicht lesbar – Übergabeliste nicht gespeichert.');
       audit.appendRow([now, email, TAB.leads, id + ' · Übergabeliste', '', 'Checkliste aktualisiert']);
     }
   } finally { lock.releaseLock(); }
@@ -230,7 +222,7 @@ function api_update_(id, patch) {
 function api_saveQuote_(id, lines) {
   var email = guard_();
   if (!Array.isArray(lines) || !lines.length || lines.length > 40) throw new Error('Ungültige Positionen.');
-  var clean = lines.map(function (l) { return [clip_(l[0], 80), clip_(l[1], 160), Number(l[2]) || 0, clip_(l[3], 10), Number(l[4]) || 0]; })
+  var clean = lines.map(function (l) { return [cell_(l[0], 80), cell_(l[1], 160), Number(l[2]) || 0, cell_(l[3], 10), Number(l[4]) || 0]; })
     .filter(function (l) { return l[0]; });
   var lock = LockService.getScriptLock(); lock.waitLock(20000);
   var res;
@@ -331,14 +323,14 @@ function api_plannerSave_(plan, target) {
 
     if (isNew) {
       leadId = nextId_();
-      sheet_(TAB.leads).appendRow([
+      leadId = appendLeadUnique_([
         leadId, now, STATUS[0], email, '', name, phone, emailAddr, clip_(c.channel || 'phone', 20),
-        cell_(s.f1.from), cell_(s.f1.to), clip_(s.f1.km, 8), kmMaps || '', '',
+        cell_(s.f1.from), cell_(s.f1.to), cell_(s.f1.km, 8), kmMaps || '', '',
         dateStr, (s.f1.hhSet && HH[s.f1.hh]) || '', accStr(s.acc.old), accStr(s.acc['new']), s.hvz ? 'ja' : 'nein', cell_(roomsStr, 300),
         est.n, round_(est.volLow), round_(est.volHigh), Math.round(est.kgMin) + '–' + Math.round(est.kgMax),
         VEH_DE[est.vehicle] + (est.trips > 1 ? ' · ' + est.trips + ' Fahrten' : ''), est.crew, round_(est.hours),
         {high: 'Hoch', medium: 'Mittel', low: 'Niedrig'}[est.conf], master.version, 'Admin-Planer', 'DE',
-        cell_(c.note || '', 1000), '', now, JSON.stringify(s).slice(0, 45000), 'Umzug (Planer)', '', '', '',
+        cell_(c.note || '', 1000), '', now, leadJson_(s), 'Umzug (Planer)', '', '', '',
         '', ''
       ]);
       sheet_(TAB.audit).appendRow([now, email, TAB.leads, leadId, '', 'Im Admin-Planer erstellt']);
@@ -361,9 +353,9 @@ function api_plannerSave_(plan, target) {
       sh.getRange(hit.row, leadCol_('Fahrzeug')).setValue(VEH_DE[est.vehicle] + (est.trips > 1 ? ' · ' + est.trips + ' Fahrten' : ''));
       sh.getRange(hit.row, leadCol_('Team')).setValue(est.crew);
       sh.getRange(hit.row, leadCol_('Stunden')).setValue(round_(est.hours));
-      var prev = {}; try { prev = JSON.parse(hit.values[leadCol_('Daten (JSON)') - 1] || '{}'); } catch (e) {}
-      ['contract', 'payer', 'handover', 'src', 'pre', 'photos'].forEach(function (k) { if (prev[k] !== undefined && s[k] === undefined) s[k] = prev[k]; });   // what only the website or the customer set
-      sh.getRange(hit.row, leadCol_('Daten (JSON)')).setValue(JSON.stringify(s).slice(0, 45000));
+      // keep everything the planner does not edit (contract, arrival, sent mails, damage reports, photos, …)
+      if (!updateLeadJson_(leadId, function (prev) { Object.keys(prev).forEach(function (k) { if (s[k] === undefined) s[k] = prev[k]; }); Object.keys(s).forEach(function (k) { prev[k] = s[k]; }); }))
+        throw new Error('Die Daten der Anfrage ' + leadId + ' sind nicht lesbar – Plan nicht gespeichert.');
       sheet_(TAB.audit).appendRow([now, email, TAB.leads, leadId, '', 'Im Admin-Planer aktualisiert']);
     }
 

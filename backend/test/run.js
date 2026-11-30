@@ -96,13 +96,16 @@ console.log('ok quick form', q.id, '|', col('Leistung'), '|', col('Quelle'));
 
 // 5c. photos after a request: token from the answer, one e-mail with the photos attached, note in the row
 assert(/^[0-9a-f]{32}$/.test(q.up), 'upload token');
-const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 0xff, 0xd9]).toString('base64');
-const photo = (extra) => Object.assign({action: 'photos', id: q.id, k: q.up, images: [{type: 'image/jpeg', data: jpg}, {type: 'image/png', data: jpg}]}, extra || {});
+const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0xff, 0xd9]).toString('base64');
+const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]).toString('base64');
+const photo = (extra) => Object.assign({action: 'photos', id: q.id, k: q.up, images: [{type: 'image/jpeg', data: jpg}, {type: 'image/png', data: png}]}, extra || {});
 assert.strictEqual(post(photo({k: 'nope'})).error, 'token');
 assert.strictEqual(post(photo({id: 'A-1'})).error, 'token');
 assert.strictEqual(post(photo({images: []})).error, 'empty');
 assert.strictEqual(post(photo({images: [{type: 'text/html', data: jpg}]})).error, 'file');
 assert.strictEqual(post(photo({images: [{type: 'image/jpeg', data: '<script>'}]})).error, 'file');
+assert.strictEqual(post(photo({images: [{type: 'image/png', data: jpg}]})).error, 'file', 'claimed type must match the bytes');
+assert.strictEqual(post(photo({images: [{type: 'image/jpeg', data: Buffer.from('<html><script>alert(1)</script></html>').toString('base64')}]})).error, 'file', 'no HTML as .jpg');
 mails.length = 0;
 let ph = post(photo({note: 'Klavier im Keller'}));
 assert(ph.ok && ph.n === 2, JSON.stringify(ph));

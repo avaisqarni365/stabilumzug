@@ -14,7 +14,7 @@
     consent: 'I agree that Stabil Umzug stores my details to arrange this appointment and contacts me about it. I can withdraw this at any time.', privacy: 'Privacy policy',
     book: 'Book appointment', booking: 'Booking …', pick: 'Choose a day and a time first.', loading: 'Loading free times …', slow: 'Still loading – the first call can take a few seconds. Rather talk right away? Call', noTimes: 'No free times on this day.',
     errLoad: 'The free times could not be loaded. Please call us or write on WhatsApp.', errTaken: 'This time has just been booked by someone else. Please choose another one.',
-    errMail: 'Please check your email address.', errAddr: 'Please enter the address for the viewing.', errGen: 'That did not work. Please try again or call us.',
+    errMail: 'Please check your email address.', errAddr: 'Please enter the address for the viewing.', errGen: 'That did not work. Please try again or call us.', errLimit: 'You already have two upcoming appointments with us. To change or add one, please call us or write on WhatsApp.',
     done: 'Your appointment is booked.', doneText: 'We have sent the confirmation and a calendar file to', add: 'Add to calendar', gcal: 'Google Calendar', ics: 'Calendar file (.ics)',
     next: 'What happens next', nextList: {visit: ['We arrive on time – the address is in your confirmation.', 'We look at all rooms, the cellar and access.', 'You get your fixed quote within 24 hours.'],
       video: ['We call you by WhatsApp video on your number.', 'Walk us through the rooms with your phone.', 'You get your quote within 24 hours.'],
@@ -28,7 +28,7 @@
     consent: 'Ich bin einverstanden, dass Stabil Umzug meine Angaben speichert, um diesen Termin zu vereinbaren, und mich dazu kontaktiert. Ich kann das jederzeit widerrufen.', privacy: 'Datenschutzerklärung',
     book: 'Termin verbindlich buchen', booking: 'Wird gebucht …', pick: 'Bitte zuerst Tag und Uhrzeit wählen.', loading: 'Freie Zeiten werden geladen …', slow: 'Lädt noch – beim ersten Aufruf dauert es einige Sekunden. Lieber direkt sprechen? Rufen Sie an:', noTimes: 'An diesem Tag ist nichts mehr frei.',
     errLoad: 'Die freien Zeiten konnten nicht geladen werden. Bitte rufen Sie uns an oder schreiben Sie per WhatsApp.', errTaken: 'Diese Zeit wurde gerade vergeben. Bitte wählen Sie eine andere.',
-    errMail: 'Bitte prüfen Sie Ihre E-Mail-Adresse.', errAddr: 'Bitte die Adresse für die Besichtigung eingeben.', errGen: 'Das hat nicht geklappt. Bitte noch einmal versuchen oder anrufen.',
+    errMail: 'Bitte prüfen Sie Ihre E-Mail-Adresse.', errAddr: 'Bitte die Adresse für die Besichtigung eingeben.', errGen: 'Das hat nicht geklappt. Bitte noch einmal versuchen oder anrufen.', errLimit: 'Sie haben bereits zwei Termine bei uns. Zum Ändern oder für einen weiteren Termin rufen Sie uns bitte an oder schreiben Sie per WhatsApp.',
     done: 'Ihr Termin ist gebucht.', doneText: 'Die Bestätigung mit Kalenderdatei haben wir geschickt an', add: 'Zum Kalender hinzufügen', gcal: 'Google Kalender', ics: 'Kalenderdatei (.ics)',
     next: 'So geht es weiter', nextList: {visit: ['Wir kommen pünktlich – die Adresse steht in Ihrer Bestätigung.', 'Wir sehen uns alle Räume, Keller und Zugang an.', 'Sie bekommen Ihr verbindliches Angebot innerhalb von 24 Stunden.'],
       video: ['Wir rufen Sie per WhatsApp-Video unter Ihrer Nummer an.', 'Sie zeigen uns die Räume mit dem Handy.', 'Sie bekommen Ihr Angebot innerhalb von 24 Stunden.'],
@@ -217,7 +217,7 @@
       S.busy = false; go.disabled = false; go.textContent = T.book;
       if (r && r.ok) { forget(); return done(r, b); }
       if (r && r.error === 'taken') { err(T.errTaken); S.time = ''; forget(); load(true); return; }
-      err(r && r.error === 'email' ? T.errMail : r && r.error === 'address' ? T.errAddr : T.errGen);
+      err(r && r.error === 'limit' ? T.errLimit : r && r.error === 'email' ? T.errMail : r && r.error === 'address' ? T.errAddr : T.errGen);
     }).catch(function () { S.busy = false; go.disabled = false; go.textContent = T.book; err(T.errGen); });
   }
 
