@@ -44,7 +44,7 @@
   }
   function head() {
     return '<span class="kicker">Team</span><div class="h"><h1>Einsätze</h1></div><div class="mk-tabs" style="display:flex;gap:8px;margin:0 0 18px">' +
-      '<a class="chip" href="#/einsaetze" aria-pressed="' + (J.tab === 'jobs') + '">Einsätze</a><a class="chip" href="#/einsaetze/bericht" aria-pressed="' + (J.tab === 'report') + '">Angebot vs. Ist</a></div>';
+      '<a class="chip" href="#/einsaetze" aria-pressed="' + (J.tab === 'jobs') + '">Einsätze</a>' + (U.role === 'team' ? '' : '<a class="chip" href="#/einsaetze/bericht" aria-pressed="' + (J.tab === 'report') + '">Angebot vs. Ist</a>') + '</div>';
   }
   function draw() {
     if (location.hash.indexOf('#/einsatz/') === 0) return drawJob();

@@ -14,6 +14,7 @@ ctx.setup();
 assert(sheets['Termine'] && sheets['Besuche'], 'setup creates Termine and Besuche');
 const get = p => ctx.doGet({parameter: p});
 const post = b => ctx.doPost({postData: {contents: JSON.stringify(b)}});
+ctx.RATE.book = [1000, 0]; ctx.BOOK_PER_CONTACT = 1000;   // many bookings in one test minute; the limits are tested at the end
 
 // --- free times: from tomorrow, opening hours, Sunday closed, 60-minute viewings end by closing time
 let s = get({action: 'slots', type: 'visit'});
@@ -149,4 +150,11 @@ assert.strictEqual(D.devices.find(x => x[0] === 'Handy')[1], 1);
 assert.deepStrictEqual(JSON.parse(JSON.stringify(D.pages[0])), ['/', 5]);
 assert.strictEqual(D.funnel.requests, 1); assert.strictEqual(D.funnel.appts, 1);
 console.log('ok dashboard: totals, 30 days, sources, devices, funnel');
+// one contact cannot fill the calendar: at most BOOK_PER_CONTACT upcoming appointments per e-mail or phone
+{ ctx.BOOK_PER_CONTACT = 2; const d = ctx.freeSlots_('call', 21).find(x => x.slots.length >= 6);
+  const me = Object.assign({}, base, {type: 'call', date: d.date, email: 'flut@example.de', phone: '+49 170 5550001'});
+  assert(post(Object.assign({}, me, {time: d.slots[0]})).ok);
+  assert(post(Object.assign({}, me, {time: d.slots[3], email: 'andere@example.de'})).ok, 'same phone, other e-mail: second one still fine');
+  assert.strictEqual(post(Object.assign({}, me, {time: d.slots[5], email: 'dritte@example.de', phone: '0170 5550001'})).error, 'limit', 'third one with the same phone (written differently) refused');
+  console.log('ok booking limit: 2 upcoming appointments per contact'); }
 console.log('ALL OK');

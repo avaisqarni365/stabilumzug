@@ -45,6 +45,7 @@ function findDoc_(nr) {
 function writeDoc_(doc, row) {
   var t = docTotals_(doc), sh = docSheet_();
   doc.totals = t;
+  docFits_(doc);
   var paid = (doc.payments || []).reduce(function (a, p) { return a + (Number(p.amount) || 0); }, 0);
   var lastPay = (doc.payments || []).length ? doc.payments[doc.payments.length - 1].date : '';
   var vals = [doc.nr, DOC_TYPES[doc.type] || doc.type, doc.status, doc.lead || '', doc.date || '', cell_(doc.to.company && doc.to.kind === 'firma' ? doc.to.company + (doc.to.name ? ' (' + doc.to.name + ')' : '') : doc.to.name, 120), t.net, t.vat, t.gross,
@@ -238,11 +239,22 @@ function docProblems_(doc) {
 }
 
 /* Next number of the yearly series. Offers AN-YYYY-NNNN; all invoices (incl. deposit, final, cancellation) RE-YYYY-NNNN. */
+/* The next free number. It is only used up by takeDocNr_ once the document is stored: if the PDF or the sheet fails,
+   the number stays free, so the invoice series has no gaps (GoBD). Call both under the script lock. */
 function nextDocNr_(type, isoDay) {
   var prefix = type === 'offer' ? 'AN' : 'RE', year = String(isoDay || today_()).slice(0, 4), key = 'seq_' + prefix + '_' + year;
   var n = (Number(config_(key)) || 0) + 1;
-  setConfig_(key, n);
   return prefix + '-' + year + '-' + ('000' + n).slice(-4);
+}
+function takeDocNr_(nr) {
+  var m = /^(AN|RE)-(\d{4})-(\d+)$/.exec(String(nr));
+  if (m) setConfig_('seq_' + m[1] + '_' + m[2], Number(m[3]));
+}
+/* A document is stored as JSON in one cell (at most 50,000 characters). */
+var DOC_JSON_MAX = 49000;
+function docFits_(doc) {
+  var n = JSON.stringify(doc).length;
+  if (n > DOC_JSON_MAX) throw new Error('Der Beleg ist zu groß zum Speichern (' + n + ' Zeichen) – bitte Texte oder Positionen kürzen.');
 }
 
 /* ------------------------------------------------------------------ document HTML (preview and PDF) */
@@ -426,9 +438,11 @@ function api_docIssue_(d) {
     doc.status = doc.type === 'offer' ? 'Offen' : 'Offen';
     doc.issuedAt = iso_(new Date()); doc.by = email;
     doc.log = (hit.doc.log || []).concat([{at: doc.issuedAt, by: email, what: 'Ausgestellt als ' + doc.nr}]);
+    doc.pdf = 'https://drive.google.com/file/d/' + 'x'.repeat(33) + '/view'; doc.pdfId = 'x'.repeat(33); docFits_(doc);   // fits once the PDF link is in
     var file = docPdf_(doc);
     doc.pdf = file.getUrl(); doc.pdfId = file.getId();
     writeDoc_(doc, hit.row);
+    takeDocNr_(doc.nr);   // only now is the number used up
     sheet_(TAB.audit).appendRow([new Date(), email, DOC_TAB, doc.nr, '', (DOC_TYPES[doc.type]) + ' ausgestellt: ' + docTotals_(doc).gross + ' €']);
   } finally { lock.releaseLock(); }
   return api_doc_(doc.nr);
@@ -436,11 +450,15 @@ function api_docIssue_(d) {
 
 function api_docDelete_(nr) {
   var email = guard_();
-  var hit = findDoc_(nr);
-  if (!hit) throw new Error('Beleg ' + nr + ' nicht gefunden.');
-  if (hit.doc.status !== 'Entwurf') throw new Error('Nur Entwürfe können gelöscht werden.');
-  docSheet_().deleteRow(hit.row);
-  sheet_(TAB.audit).appendRow([new Date(), email, DOC_TAB, nr, '', 'Entwurf gelöscht']);
+  // under the lock: deleting a row moves all rows below, and issuing or paying writes to a row number
+  var lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    var hit = findDoc_(nr);
+    if (!hit) throw new Error('Beleg ' + nr + ' nicht gefunden.');
+    if (hit.doc.status !== 'Entwurf') throw new Error('Nur Entwürfe können gelöscht werden.');
+    docSheet_().deleteRow(hit.row);
+    sheet_(TAB.audit).appendRow([new Date(), email, DOC_TAB, nr, '', 'Entwurf gelöscht']);
+  } finally { lock.releaseLock(); }
   return true;
 }
 
@@ -490,17 +508,20 @@ function api_docSend_(nr, msg) {
 /* Offer answered: accepted (request becomes "Gebucht") or declined. */
 function api_docOffer_(nr, accepted) {
   var email = guard_();
-  var hit = findDoc_(nr);
-  if (!hit || hit.doc.type !== 'offer') throw new Error('Angebot ' + nr + ' nicht gefunden.');
-  if (hit.doc.status === 'Entwurf') throw new Error('Bitte das Angebot zuerst ausstellen.');
-  var doc = hit.doc;
-  doc.status = accepted ? 'Angenommen' : 'Abgelehnt';
-  doc.log = (doc.log || []).concat([{at: iso_(new Date()), by: email, what: doc.status}]);
-  writeDoc_(doc, hit.row);
-  if (doc.lead) {
-    var lh = findLead_(doc.lead);
-    if (lh) sheet_(TAB.leads).getRange(lh.row, leadCol_('Status')).setValue(accepted ? 'Gebucht' : 'Verloren');
-  }
+  var lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    var hit = findDoc_(nr);
+    if (!hit || hit.doc.type !== 'offer') throw new Error('Angebot ' + nr + ' nicht gefunden.');
+    if (hit.doc.status === 'Entwurf') throw new Error('Bitte das Angebot zuerst ausstellen.');
+    var doc = hit.doc;
+    doc.status = accepted ? 'Angenommen' : 'Abgelehnt';
+    doc.log = (doc.log || []).concat([{at: iso_(new Date()), by: email, what: doc.status}]);
+    writeDoc_(doc, hit.row);
+    if (doc.lead) {
+      var lh = findLead_(doc.lead);
+      if (lh) sheet_(TAB.leads).getRange(lh.row, leadCol_('Status')).setValue(accepted ? 'Gebucht' : 'Verloren');
+    }
+  } finally { lock.releaseLock(); }
   return api_doc_(nr);
 }
 
@@ -549,6 +570,7 @@ function api_docCancel_(nr, reason) {
     st.log = [{at: st.issuedAt, by: email, what: 'Stornorechnung zu ' + o.nr + (reason ? ': ' + clip_(reason, 120) : '')}];
     var file = docPdf_(st); st.pdf = file.getUrl(); st.pdfId = file.getId();
     writeDoc_(st);
+    takeDocNr_(st.nr);
     o.status = 'Storniert'; o.cancelledBy = st.nr;
     o.log = (o.log || []).concat([{at: st.issuedAt, by: email, what: 'Storniert durch ' + st.nr}]);
     writeDoc_(o, hit.row);
@@ -571,12 +593,13 @@ function api_docCopy_(nr, type) {
   d.validUntil = type === 'offer' ? addDays_(d.date, c.offer_days) : ''; d.payDays = c.pay_days; d.due = type === 'offer' ? '' : addDays_(d.date, c.pay_days);
   d.deposit = 0; d.cancelledBy = ''; d.issuedAt = '';
   if (type === 'final') {
-    // deduct every paid deposit invoice of the same request
-    d.deposit = cents_(allDocs_().filter(function (x) { return x.type === 'deposit' && x.lead && x.lead === o.lead && x.status !== 'Storniert'; })
+    // deduct every issued deposit invoice of the same request (drafts were never sent; cancelled ones are void)
+    d.deposit = cents_(allDocs_().filter(function (x) { return x.type === 'deposit' && x.lead && x.lead === o.lead && x.status !== 'Storniert' && x.status !== 'Entwurf'; })
       .reduce(function (a, x) { return a + x.gross; }, 0));
   }
   d.by = email; d.log = [{at: iso_(new Date()), by: email, what: 'Entwurf aus ' + o.nr}];
-  writeDoc_(d);
+  var lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try { writeDoc_(d); } finally { lock.releaseLock(); }
   return d.nr;
 }
 

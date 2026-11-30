@@ -14,7 +14,9 @@ var TAB = {
 };
 /* Admin users (login with username and password). The owner adds a row and types a password into "Neues Passwort";
    it is stored only as a salted hash (column E/F) and the plain cell is cleared – on edit or at the first login. */
-var USER_COLS = ['Benutzername', 'Name', 'Aktiv', 'Neues Passwort', 'Passwort (verschlüsselt)', 'Salt', 'Letzte Anmeldung'];
+var USER_COLS = ['Benutzername', 'Name', 'Aktiv', 'Neues Passwort', 'Passwort (verschlüsselt)', 'Salt', 'Letzte Anmeldung', 'Rolle'];
+/* Rolle "Team": a crew phone login that only sees the Einsätze. Empty or anything else: office (everything). */
+function userRole_(v) { return /^(team|crew|mitarbeiter)$/i.test(String(v || '').trim()) ? 'team' : 'office'; }
 var PW_MIN = 8;
 var DEFAULT_SITE = 'https://www.stabilumzug.de';   // first catalogue is read from here unless SITE_URL or GITHUB_REPO is set
 var STATUS = ['Neu', 'In Arbeit', 'Angebot raus', 'Gebucht', 'Erledigt', 'Verloren'];
@@ -63,7 +65,10 @@ function hhmm_(min) { return ('0' + Math.floor(min / 60)).slice(-2) + ':' + ('0'
 function allAppts_() {
   var sh = ss_().getSheetByName(TAB.appts);
   if (!sh || sh.getLastRow() < 2) return [];
-  return sh.getRange(2, 1, sh.getLastRow() - 1, APPT_COLS.length).getValues().filter(function (v) { return v[0]; }).map(function (v, i) {
+  // number the rows before dropping empty ones: one blank row must not shift later appointments onto another customer's row
+  return sh.getRange(2, 1, sh.getLastRow() - 1, APPT_COLS.length).getValues().map(function (v, i) { return {v: v, row: i + 2}; })
+    .filter(function (x) { return x.v[0]; }).map(function (x) {
+    var v = x.v, i = x.row - 2;
     var g = function (n) { return v[APPT_COLS.indexOf(n)]; };
     var time = g('Uhrzeit') instanceof Date ? Utilities.formatDate(g('Uhrzeit'), 'Europe/Berlin', 'HH:mm') : String(g('Uhrzeit')).replace(/^'/, '');
     return {row: i + 2, nr: String(g('Nr')), received: iso_(g('Eingang')), status: String(g('Status')), type: apptType_(g('Art')), date: String(day_(g('Datum'))).replace(/^'/, ''), time: time,
@@ -160,7 +165,11 @@ function usersSheet_() {
     sh.getRange(1, 1, 1, USER_COLS.length).setValues([USER_COLS]).setFontWeight('bold').setBackground('#17304f').setFontColor('#ffffff');
     sh.setFrozenRows(1);
     sh.getRange(1, USER_COLS.length + 2).setValue('Neuer Benutzer: Benutzername, Name, Aktiv = ja und ein Passwort (mind. ' + PW_MIN + ' Zeichen) unter „Neues Passwort“ eintragen. ' +
-      'Es wird sofort verschlüsselt und die Zelle geleert. Löschen: Zeile löschen oder Aktiv = nein. Passwort ändern: neues Passwort eintragen.');
+      'Es wird sofort verschlüsselt und die Zelle geleert. Löschen: Zeile löschen oder Aktiv = nein. Passwort ändern: neues Passwort eintragen. ' +
+      'Rolle = Team: nur die Einsätze (Handy der Mitarbeiter); leer = Büro (alles).');
+  } else if (!sh.getRange(1, USER_COLS.length).getValue()) {
+    // sheets made before the role column: add its header; existing users stay office users
+    sh.getRange(1, USER_COLS.length).setValue('Rolle').setFontWeight('bold').setBackground('#17304f').setFontColor('#ffffff');
   }
   return sh;
 }
@@ -261,6 +270,56 @@ function ensureLeadHeader_() {
 function leadCol_(name) { var i = LEAD_COLS.indexOf(name); if (i < 0) throw new Error('Spalte unbekannt: ' + name); return i + 1; }
 
 /* The lead row with this ID: {row, values}. */
+/* Appends a lead row and makes sure its ID is unique. The website and the admin app are two Apps Script projects whose
+   locks do not see each other, so both can pick the same next number at the same moment. The later of the two rows
+   (further down) then takes a new number. Call it before anything else is written with the ID. Returns the final ID. */
+function appendLeadUnique_(row) {
+  var sh = sheet_(TAB.leads), ri = LEAD_COLS.indexOf('Eingang'), ni = LEAD_COLS.indexOf('Name');
+  sh.appendRow(row);
+  var stamp = function (d) { return d instanceof Date ? d.getTime() : String(d); };
+  for (var tries = 0; tries < 5; tries++) {
+    if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp.flush) SpreadsheetApp.flush();
+    var n = sh.getLastRow(); if (n < 2) break;
+    var v = sh.getRange(2, 1, n - 1, ni + 1).getValues(), first = -1, mine = -1;
+    for (var i = 0; i < v.length; i++) {
+      if (String(v[i][0]) !== String(row[0])) continue;
+      if (first < 0) first = i;
+      if (stamp(v[i][ri]) === stamp(row[ri]) && String(v[i][ni]) === String(row[ni])) mine = i;
+    }
+    if (mine < 0 || mine === first) break;
+    row[0] = nextId_();
+    sh.getRange(mine + 2, 1).setValue(row[0]);
+  }
+  return String(row[0]);
+}
+
+/* The request JSON (column "Daten (JSON)"). Never cut it: a cut JSON cannot be read and would later be replaced by {}.
+   parseLeadJson_ returns null when the cell cannot be read – then nothing may be written over it. */
+var JSON_MAX = 45000;
+function leadJson_(o) {
+  var s = JSON.stringify(o || {});
+  if (s.length > JSON_MAX) throw new Error('Die Daten dieser Anfrage sind zu groß (' + s.length + ' Zeichen) – bitte Notizen oder Gegenstände kürzen.');
+  return s;
+}
+function parseLeadJson_(v) {
+  if (v === '' || v == null) return {};
+  try { var o = JSON.parse(String(v)); return o && typeof o === 'object' && !Array.isArray(o) ? o : null; } catch (e) { return null; }
+}
+/* Read, change and write one request's JSON under the script lock, from the row as it is now (not an older copy).
+   fn(meta) changes meta in place. Returns meta, or null when the request is gone or its JSON is unreadable. */
+function updateLeadJson_(id, fn) {
+  var lock = LockService.getScriptLock(), own = !(lock.hasLock && lock.hasLock());
+  if (own) lock.waitLock(20000);
+  try {
+    var hit = findLead_(id); if (!hit) return null;
+    var meta = parseLeadJson_(hit.values[JSON_COL - 1]);
+    if (!meta) { console.error('unreadable JSON, not changed: ' + id); return null; }
+    fn(meta);
+    sheet_(TAB.leads).getRange(hit.row, JSON_COL).setValue(leadJson_(meta));
+    return meta;
+  } finally { if (own) lock.releaseLock(); }
+}
+
 function findLead_(id) {
   var sh = sheet_(TAB.leads), ids = sh.getRange(1, 1, Math.max(1, sh.getLastRow()), 1).getValues();
   for (var i = 1; i < ids.length; i++) {
@@ -432,12 +491,15 @@ function apptMails_(a, kind, note) {
       (en ? '\n\nThe updated calendar file is attached.' : '\n\nDie aktualisierte Kalenderdatei ist angehängt.') + sign;
   }
   try {
-    if (kind === 'booked' && typeof mailOk_ === 'function' && !mailOk_(a.email)) throw new Error('mail limit ' + a.nr);   // website bookings only
-    var mail = {to: a.email, subject: subject, body: body, name: 'Stabil Umzug'};
-    if (file) mail.attachments = [file];
     var office = String(config_('notify_email') || Session.getEffectiveUser().getEmail() || '');
-    if (office) mail.replyTo = office;
-    MailApp.sendEmail(mail);
+    // website bookings only: the visitor-mail limit skips the customer mail, never the calendar entry or the office mail
+    if (kind === 'booked' && typeof mailOk_ === 'function' && !mailOk_(a.email)) console.warn('mail limit, no customer mail for ' + a.nr);
+    else {
+      var mail = {to: a.email, subject: subject, body: body, name: 'Stabil Umzug'};
+      if (file) mail.attachments = [file];
+      if (office) mail.replyTo = office;
+      try { MailApp.sendEmail(mail); } catch (err) { console.error(err); }
+    }
     if (kind === 'booked') {
       apptCalendarSync_(a);
     }
@@ -458,7 +520,7 @@ function apptCalendarSync_(a) {
     var start = new Date(a.date + 'T' + a.time + ':00');
     if (isNaN(start.getTime())) return '';
     var end = new Date(start.getTime() + (Number(a.min) || 30) * 60000);
-    var T = APPT_TYPES[a.type] || {de: a.type, en: a.type};
+    var T = APPT_TYPES[a.type] || {de: a.type, en: a.type}, meetLink = a.meetUrl || '';
     var where = a.type === 'visit' ? (a.address || 'Kundenadresse') : (a.type === 'video' ? 'Google Meet / WhatsApp Video' : 'Telefon: ' + a.phone);
     var desc = [
       'Termin: ' + T.de + ' (' + (a.min || 30) + ' min)',

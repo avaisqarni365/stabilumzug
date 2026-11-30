@@ -23,6 +23,7 @@ function ss_() { return SpreadsheetApp.getActive(); }
 function doGet(e) {
   var p = (e && e.parameter) || {};
   try {
+    if (!rateLimit_('get')) return json({ok: false, error: 'busy'});
     if (p.action === 'health') return json(p.pdf ? {ok: true, pdf: pdfCheck_()} : {ok: true, version: masterVersion_(), warm: PropertiesService.getScriptProperties().getProperty('WARM_TRIGGER') === '1', warmErr: PropertiesService.getScriptProperties().getProperty('WARM_ERR') || ''});
     if (p.action === 'draft') return json(loadDraft_(String(p.ref || ''), String(p.token || '')));
     if (p.action === 'portal') return json(portal_(String(p.id || ''), String(p.k || '')));
@@ -75,25 +76,44 @@ function json(o) {
   return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
 }
 
-/* At most 60 requests per minute in total: enough for a moving company, a brake for scripts. */
-/* Requests per minute for all visitors together, separately per kind: page views must never block a request form. */
-var RATE = {hit: 600, write: 20, read: 60};
-var WRITE_ACTIONS = ['lead', 'quick', 'book', 'photos', 'saveDraft', 'accept', 'resend', 'handover', 'damage'];
+/* Apps Script does not see the visitor's IP address, so the limits count all visitors together. Each kind of call
+   has its own pool, so a flood of one cheap action (drafts, page views, chat) can never block the calls that bring
+   work in: requests, quote acceptance and bookings. [per minute, per day]; 0 = no daily cap. */
+var RATE = {
+  hit:   [600, 0],     // page views
+  req:   [20, 300],    // planner request, short form, quote acceptance
+  book:  [5, 20],      // appointment bookings (each one takes a slot and sends mails; also 2 per contact: book_)
+  misc:  [20, 400],    // drafts, photos, link resend, handover, damage report
+  route: [30, 0],      // distance and route check (Maps has its own daily budget: mapsOk_)
+  chat:  [10, 0],      // chat assistant (Gemini has its own daily budget: aiChat_)
+  read:  [60, 0]       // GET: customer page, draft, free slots, health
+};
+var POOL = {hit: 'hit', lead: 'req', quick: 'req', accept: 'req', book: 'book',
+            saveDraft: 'misc', photos: 'misc', resend: 'misc', handover: 'misc', damage: 'misc',
+            route: 'route', routeMap: 'route', chat: 'chat'};
 function rateLimit_(action) {
-  var kind = action === 'hit' ? 'hit' : WRITE_ACTIONS.indexOf(action) >= 0 ? 'write' : 'read';
-  var cache = CacheService.getScriptCache(), key = 'rl_' + kind + '_' + Math.floor(Date.now() / 60000);
-  var n = Number(cache.get(key) || 0) + 1;
-  cache.put(key, String(n), 120);
-  return n <= RATE[kind];
+  var kind = POOL[action] || 'read', lim = RATE[kind], now = new Date(), cache = CacheService.getScriptCache();
+  var mk = 'rl_' + kind + '_' + Math.floor(now.getTime() / 60000), n = Number(cache.get(mk) || 0) + 1;
+  cache.put(mk, String(n), 120);
+  if (n > lim[0]) return false;
+  if (!lim[1]) return true;
+  var dk = 'rld_' + kind + '_' + Utilities.formatDate(now, 'Europe/Berlin', 'yyyyMMdd'), d = Number(cache.get(dk) || 0) + 1;
+  cache.put(dk, String(d), 90000);
+  return d <= lim[1];
 }
 
-/* E-mails to an address a visitor typed in: at most 5 a day per address (protects strangers and the mail quota). */
+/* E-mails to an address a visitor typed in: at most 5 a day per address (protects strangers), at most 40 a day in
+   total, and never the last 25 of the account's daily mail quota – those stay for the office notifications. */
+var VISITOR_MAILS_DAY = 40, MAIL_RESERVE = 25;
 function mailOk_(addr) {
   var a = String(addr || '').toLowerCase().trim();
   if (!a) return false;
+  try { if (MailApp.getRemainingDailyQuota() <= MAIL_RESERVE) return false; } catch (err) { console.error(err); }
   var cache = CacheService.getScriptCache(), key = 'ml_' + Utilities.base64EncodeWebSafe(a).slice(0, 200), n = Number(cache.get(key) || 0);
-  if (n >= 5) return false;
+  var dk = 'ml_day_' + Utilities.formatDate(new Date(), 'Europe/Berlin', 'yyyyMMdd'), all = Number(cache.get(dk) || 0);
+  if (n >= 5 || all >= VISITOR_MAILS_DAY) return false;
   cache.put(key, String(n + 1), 86400);
+  cache.put(dk, String(all + 1), 90000);
   return true;
 }
 
@@ -107,6 +127,7 @@ function saveLead_(b) {
   var name = clip_(c.name, 80), phone = clip_(c.phone, 40), email = clip_(c.email, 120);
   if (!name || (!phone && !email)) return {ok: false, error: 'contact'};
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return {ok: false, error: 'email'};
+  if (JSON.stringify(s).length > JSON_MAX) return {ok: false, error: 'state'};   // never stored cut
   if (!s.f1 || !s.acc || typeof s.inv !== 'object') return {ok: false, error: 'state'};
   var payer = payer_(s.payer), pre = s.pre === true;
   if (pre && !email) return {ok: false, error: 'pre_email'};   // the pre-agreement is sent by e-mail
@@ -128,14 +149,14 @@ function saveLead_(b) {
     var src = s.src || {};
     var srcTxt = [src.utm_source, src.utm_medium, src.utm_campaign, src.utm_term].filter(Boolean).join(' / ') || src.ref || (src.gclid ? 'Google Ads' : 'direkt');
     var date = moveDate_(s.f1);
-    sheet_(TAB.leads).appendRow([
+    id = appendLeadUnique_([
       id, now, STATUS[0], '', '', cell_(name, 80), cell_(phone, 40), cell_(email, 120), cell_(c.channel, 20),
       cell_(s.f1.from), cell_(s.f1.to), cell_(s.f1.km, 8), route.ok ? route.km : '', route.ok ? route.min : '',
       date, (s.f1.hhSet && HH[s.f1.hh]) || '', acc(s.acc.old), acc(s.acc['new']), s.hvz ? 'ja' : 'nein', cell_(rooms, 300),
       est.n, round_(est.volLow), round_(est.volHigh), Math.round(est.kgMin) + '–' + Math.round(est.kgMax),
       VEH_DE[est.vehicle] + (est.trips > 1 ? ' · ' + est.trips + ' Fahrten' : ''), est.crew, round_(est.hours),
       {high: 'Hoch', medium: 'Mittel', low: 'Niedrig'}[est.conf], master.version, cell_(srcTxt, 120), b.lang === 'en' ? 'EN' : 'DE',
-      cell_(c.note, 1000), cell_(s.ref, 20), now, JSON.stringify(s).slice(0, 45000), 'Umzug (Planer)', '', '', '',
+      cell_(c.note, 1000), cell_(s.ref, 20), now, JSON.stringify(s), 'Umzug (Planer)', '', '', '',
       cell_(payer.text, 300), pre ? 'V-' + id + ' zugestimmt am ' + Utilities.formatDate(now, 'Europe/Berlin', 'dd.MM.yyyy HH:mm') : ''
     ]);
     rows = [];
@@ -180,6 +201,7 @@ function saveQuick_(b) {
   var name = clip_(f.name, 80), phone = clip_(f.phone, 40), email = clip_(f.email, 120);
   if (!name || (!phone && !email)) return {ok: false, error: 'contact'};
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return {ok: false, error: 'email'};
+  if (JSON.stringify(f).length > 20000) return {ok: false, error: 'too_large'};
   var service = SERVICE_DE[f.service] || SERVICE_DE.other;
   var from = clip_(f.from, 200), to = clip_(f.to, 200);
   var route = (from && to) ? route_(from, to) : {ok: false};
@@ -195,16 +217,16 @@ function saveQuick_(b) {
     LEAD_COLS.forEach(function () { row.push(''); });
     var set = function (col, v) { row[LEAD_COLS.indexOf(col)] = v; };
     set('ID', id); set('Eingang', now); set('Status', STATUS[0]);
-    set('Name', cell_(name, 80)); set('Telefon', cell_(phone, 40)); set('E-Mail', cell_(email, 120)); set('Kontaktweg', clip_(f.channel, 20));
+    set('Name', cell_(name, 80)); set('Telefon', cell_(phone, 40)); set('E-Mail', cell_(email, 120)); set('Kontaktweg', cell_(f.channel, 20));
     set('Von', cell_(from)); set('Nach', cell_(to));
     if (route.ok) { set('km (Maps)', route.km); set('Fahrzeit min', route.min); }
     set('Termin', cell_(f.date, 10) || 'flexibel');
     set('Räume', f.rooms ? clip_(f.rooms, 6) + ' Zimmer' : '');
     set('Quelle', cell_(srcTxt, 120)); set('Sprache', b.lang === 'en' ? 'EN' : 'DE');
     set('Nachricht', cell_(f.message, 1000)); set('Einwilligung', now);
-    set('Daten (JSON)', JSON.stringify({form: f, src: src}).slice(0, 45000));
+    set('Daten (JSON)', leadJson_({form: f, src: src}));
     set('Leistung', service + ' (Kurzformular)');
-    sheet_(TAB.leads).appendRow(row);
+    id = appendLeadUnique_(row);
   } finally {
     lock.releaseLock();
   }
@@ -339,8 +361,9 @@ function customerMails_(now) {
     try {
       MailApp.sendEmail({to: email, name: 'Stabil Umzug', subject: M[0],
         body: (en ? 'Hello ' : 'Guten Tag ') + name + ',' + NLQ + M[1] + NLQ + link + (kind === 'thanks' ? '#schaden' : '') + NLQ + (en ? 'Kind regards' : 'Viele Grüße') + '\nStabil Umzug · 0163 9688190'});
-      sent[kind] = today; meta.mails = sent; n++;
-      sh.getRange(i + 1, JSON_COL).setValue(JSON.stringify(meta).slice(0, 49000));
+      n++;
+      // written from the row as it is now, under the lock: no older copy overwrites what the office or the customer changed meanwhile
+      updateLeadJson_(id, function (m) { m.mails = m.mails || {}; m.mails[kind] = today; });
     } catch (err) { console.error('customer mail', id, err); }
   }
   return n;
@@ -356,12 +379,10 @@ function damage_(b) {
   try {
     hit = leadByToken_(id, String(b.k || ''));
     if (!hit) return {ok: false, error: 'not_found'};
-    var meta = {}; try { meta = JSON.parse(hit.values[JSON_COL - 1] || '{}'); } catch (e) {}
-    meta.damage = (meta.damage || []).concat([{at: iso_(new Date()), text: text}]).slice(-10);
-    sheet_(TAB.leads).getRange(hit.row, JSON_COL).setValue(JSON.stringify(meta).slice(0, 49000));
+    updateLeadJson_(id, function (m) { m.damage = (m.damage || []).concat([{at: iso_(new Date()), text: text}]).slice(-10); });
     var col = leadCol_('Notizen'), old = String(hit.values[col - 1] || '');
     sheet_(TAB.leads).getRange(hit.row, col).setValue(cell_((old ? old + '\n' : '') + 'Schadensmeldung (Kunde, ' + Utilities.formatDate(new Date(), 'Europe/Berlin', 'dd.MM.yyyy') + '): ' + text, 2000));
-    sheet_(TAB.audit).appendRow([new Date(), 'Kunde', TAB.leads, id + ' · Schadensmeldung', '', text.slice(0, 200)]);
+    sheet_(TAB.audit).appendRow([new Date(), 'Kunde', TAB.leads, id + ' · Schadensmeldung', '', cell_(text, 200)]);
   } finally { lock.releaseLock(); }
   var to = config_('notify_email') || Session.getEffectiveUser().getEmail();
   if (to) try { MailApp.sendEmail({to: to, subject: 'Schadensmeldung zu ' + id, body: 'Der Kunde meldet einen Schaden:' + NLQ + text + NLQ + adminLink_(id)}); } catch (err) { console.error(err); }
@@ -407,11 +428,9 @@ function accept_(id, k, confirm, sig, signer, waiver, bk) {
     }
 
     // the signature image has its own tab (a cell holds 50,000 characters; the request JSON already uses up to 45,000)
-    if (sig) sigSheet_().appendRow([id, now, signerName, sig]);
-    var jsonMeta = {};
-    try { jsonMeta = JSON.parse(hit.values[JSON_COL - 1] || '{}'); } catch (e) {}
-    jsonMeta.contract = {signed: true, signedAt: nowIso, signer: signerName, sigUrl: sigUrl, sigStored: !!sig, waiver: !!waiver, date: B.date, payment: B.payment};
-    sheet_(TAB.leads).getRange(hit.row, JSON_COL).setValue(JSON.stringify(jsonMeta).slice(0, 49000));
+    if (sig) sigSheet_().appendRow([id, now, cell_(signerName, 80), sig]);
+    var contract = {signed: true, signedAt: nowIso, signer: signerName, sigUrl: sigUrl, sigStored: !!sig, waiver: !!waiver, date: B.date, payment: B.payment};
+    if (!updateLeadJson_(id, function (m) { m.contract = contract; })) return {ok: false, error: 'server'};   // unreadable data: do not book without the contract record
     var colNote = leadCol_('Notizen'), oldNote = String(hit.values[colNote - 1] || '');
     var signNote = 'Vertrag digital gezeichnet von ' + signerName + ' am ' + nowDe + ' Uhr · Umzugstag ' + B.date.split('-').reverse().join('.') +
       (B.moved ? ' (vom Kunden geändert)' : '') + ' · ' + PAYMENTS[B.payment] + (waiver ? ' · vorzeitiger Beginn verlangt (§ 356 Abs. 4 BGB)' : '') + (sigUrl ? ' (Drive: ' + sigUrl + ')' : '');
@@ -503,6 +522,7 @@ function route_(from, to) {
   var key = 'rt_' + Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, from + '|' + to));
   var hit = cache.get(key);
   if (hit) return JSON.parse(hit);
+  if (!mapsOk_()) return {ok: false, error: 'busy'};   // shares the daily Maps budget with the route check
   var res;
   try {
     var d = Maps.newDirectionFinder().setOrigin(from).setDestination(to).setMode(Maps.DirectionFinder.Mode.DRIVING)
@@ -513,10 +533,21 @@ function route_(from, to) {
     } else res = {ok: false, error: 'not_found'};
   } catch (err) {
     console.error(err);
-    res = {ok: false, error: 'maps'};
+    return {ok: false, error: 'maps'};   // not cached: a quota or network error must not stick to this address pair for hours
   }
   cache.put(key, JSON.stringify(res), 21600);
   return res;
+}
+
+/* The daily Maps budget for anonymous visitors (planner distance, route check and lead routing together):
+   at most 30 new lookups a minute and 800 a day. Cached answers cost nothing. */
+function mapsOk_() {
+  var cache = CacheService.getScriptCache(), now = new Date();
+  var mk = 'rm_m_' + Math.floor(now.getTime() / 60000), dk = 'rm_d_' + Utilities.formatDate(now, 'Europe/Berlin', 'yyyyMMdd');
+  var perMin = Number(cache.get(mk)) || 0, perDay = Number(cache.get(dk)) || 0;
+  if (perMin >= 30 || perDay >= 800) return false;
+  cache.put(mk, String(perMin + 1), 120); cache.put(dk, String(perDay + 1), 90000);
+  return true;
 }
 
 /* Route check on the website (home page and service pages): distance, drive time and a map of the route.
@@ -526,15 +557,11 @@ function routeMap_(b) {
   var from = clip_(b.from, 200), to = clip_(b.to, 200);
   if (from.length < 3 || to.length < 3) return {ok: false, error: 'address'};
   var cache = CacheService.getScriptCache(), now = new Date();
-  // protect the daily Maps quota: at most 30 new checks a minute and 800 a day
-  var mk = 'rm_m_' + Math.floor(now.getTime() / 60000), dk = 'rm_d_' + Utilities.formatDate(now, 'Europe/Berlin', 'yyyyMMdd');
   var key = 'rm_' + Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, from.toLowerCase() + '|' + to.toLowerCase()));
   var res = null, hit = cache.get(key);
   if (hit) res = JSON.parse(hit);
   else {
-    var perMin = Number(cache.get(mk)) || 0, perDay = Number(cache.get(dk)) || 0;
-    if (perMin >= 30 || perDay >= 800) return {ok: false, error: 'busy'};
-    cache.put(mk, String(perMin + 1), 120); cache.put(dk, String(perDay + 1), 90000);
+    if (!mapsOk_()) return {ok: false, error: 'busy'};
     try {
       var d = Maps.newDirectionFinder().setOrigin(from).setDestination(to).setMode(Maps.DirectionFinder.Mode.DRIVING)
         .setRegion('de').setLanguage('de').getDirections();
@@ -577,8 +604,10 @@ function saveDraft_(b) {
   var s = b.state;
   if (!s || typeof s !== 'object' || !s.ref) return {ok: false, error: 'state'};
   var ref = clip_(s.ref, 20), token = clip_(b.token, 40);
+  if (!/^[A-Za-z0-9_-]{1,20}$/.test(ref) || (token && !/^[A-Za-z0-9_-]{8,40}$/.test(token))) return {ok: false, error: 'state'};   // plain codes only: nothing a sheet would read as a formula
   var sh = sheet_(TAB.drafts), data = sh.getDataRange().getValues();
-  var now = new Date(), until = new Date(now.getTime() + 30 * 864e5), payload = JSON.stringify(s).slice(0, 45000);
+  var now = new Date(), until = new Date(now.getTime() + 30 * 864e5), payload = JSON.stringify(s);
+  if (payload.length > JSON_MAX) return {ok: false, error: 'too_large'};   // a cut draft could not be loaded again
   for (var i = 1; i < data.length; i++) {
     if (data[i][0] === ref && token && data[i][1] === token) {
       sh.getRange(i + 1, 3, 1, 3).setValues([[now, until, payload]]);
@@ -798,9 +827,14 @@ function purgeOld_(now) {
 }
 
 function daily() {
-  var drafts = sheet_(TAB.drafts), data = drafts.getDataRange().getValues(), now = new Date();
-  for (var i = data.length - 1; i >= 1; i--) { if (data[i][3] && new Date(data[i][3]) < now) drafts.deleteRow(i + 1); }
+  var now = new Date();
   try { flushHits(); } catch (err) { console.error(err); }
+  // Deleting rows shifts every row below. Requests (accept, damage report, photos, drafts) find a row and then write
+  // to it, so all deleting happens under the same script lock.
+  var lock = LockService.getScriptLock(); lock.waitLock(60000);
+  try {
+  var drafts = sheet_(TAB.drafts), data = drafts.getDataRange().getValues();
+  for (var i = data.length - 1; i >= 1; i--) { if (data[i][3] && new Date(data[i][3]) < now) drafts.deleteRow(i + 1); }
   var visits = ss_().getSheetByName(TAB.visits);   // anonymous daily counts: kept 13 months for year-on-year comparison
   if (visits) {
     var vv = visits.getDataRange().getValues(), vcut = Utilities.formatDate(new Date(now.getTime() - 400 * 864e5), 'Europe/Berlin', 'yyyy-MM-dd');
@@ -812,7 +846,8 @@ function daily() {
     for (var j = rv.length - 1; j >= 1; j--) { if (rv[j][0] && new Date(rv[j][0]) < cut) routes.deleteRow(j + 1); }
   }
   try { purgeOld_(now); } catch (err) { console.error(err); }
-  try { customerMails_(now); } catch (err) { console.error(err); }
+  } finally { lock.releaseLock(); }
+  try { customerMails_(now); } catch (err) { console.error(err); }   // takes the lock per write itself
   var leads = sheet_(TAB.leads).getDataRange().getValues().slice(1), open = [];
   leads.forEach(function (r) {
     var age = (now - new Date(r[1])) / 864e5;
@@ -823,14 +858,22 @@ function daily() {
 }
 
 /* ------------------------------------------------------------------ AI Chatbot (Gemini & Intelligent Moving Advisor) */
+var GEMINI_DAY = 200;
+function geminiOk_() {
+  var cache = CacheService.getScriptCache(), dk = 'ai_d_' + Utilities.formatDate(new Date(), 'Europe/Berlin', 'yyyyMMdd'), n = Number(cache.get(dk) || 0);
+  if (n >= (Number(PropertiesService.getScriptProperties().getProperty('GEMINI_DAY')) || GEMINI_DAY)) return false;
+  cache.put(dk, String(n + 1), 90000);
+  return true;
+}
+
 function aiChat_(b) {
   var msg = String(b.message || '').trim().slice(0, 1000);   // a question, not a document
   if (!msg) return {ok: false, error: 'empty'};
   var lang = (b.lang === 'en' || /^[a-zA-Z\s?!,.-]+$/.test(msg) && /\b(hello|hi|quote|price|moving|furniture|apartment)\b/i.test(msg)) ? 'en' : 'de';
   var apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
 
-  // 1. Try Google Gemini API if key is present
-  if (apiKey) {
+  // 1. Try Google Gemini API if key is present – at most GEMINI_DAY calls a day (it costs money); after that the built-in answers
+  if (apiKey && geminiOk_()) {
     try {
       var systemInstruction = "Du bist der intelligente, freundliche KI-Umzugsberater von 'Stabil Umzug' (Inhaber: Ibrahim Abdelaal, Karlstraße 32, 45329 Essen, Telefon/WhatsApp: 0163 9688190). " +
         "Dienstleistungen: Privatumzüge, Firmenumzüge, Entrümpelung, Möbel- und Küchenmontage, Halteverbotszonen, Klaviertransporte. " +

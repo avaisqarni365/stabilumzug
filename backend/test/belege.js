@@ -129,6 +129,18 @@ const finNr = ctx.api_docCopy_(r.doc.nr, 'final');
 const fin = ctx.api_doc_(finNr).doc;
 near(fin.deposit, 300); assert.strictEqual(fin.type, 'final');
 console.log('ok deposit invoice ' + r.doc.nr + ', final invoice draft deducts 300 €');
+// a deposit invoice still in draft is not deducted
+{ const dn = ctx.api_docNew_('deposit', LEAD), dd = ctx.api_doc_(dn).doc;
+  dd.lines = [{title: 'Abschlag', detail: '', qty: 1, unit: 'Pausch.', price: 500, vat: 19, disc: 0, labour: false}]; ctx.api_docSave_(dd);
+  near(ctx.api_doc_(ctx.api_docCopy_(r.doc.nr, 'final')).doc.deposit, 300); }
+// a failed PDF does not use up an invoice number
+{ const nx = ctx.api_docNew_('invoice', LEAD), d = ctx.api_doc_(nx).doc, expect = ctx.nextDocNr_('invoice', d.date || ctx.today_());
+  d.lines = [{title: 'Umzug', detail: '', qty: 1, unit: 'Pausch.', price: 100, vat: 19, disc: 0, labour: false}]; d.serviceDate = d.serviceDate || ctx.today_();
+  const pdf = ctx.docPdf_; ctx.docPdf_ = () => { throw new Error('Drive down'); };
+  assert.throws(() => ctx.api_docIssue_(d), /Drive down/);
+  ctx.docPdf_ = pdf;
+  assert.strictEqual(ctx.nextDocNr_('invoice', d.date || ctx.today_()), expect, 'number still free after the failure');
+  console.log('ok invoices: drafts not deducted, no number gap after a failed PDF (' + expect + ' still free)'); }
 
 // --- list for the overview
 const list = ctx.api_docs_().docs;
@@ -229,6 +241,14 @@ console.log('ok planner conversion: plan saved and converted directly to offer d
   const rep = JSON.parse(JSON.stringify(ctx.api_jobReport_()));
   const x = rep.rows.find(y => y.id === id);
   assert.strictEqual(x.planManHours + ' ' + x.manHours + ' ' + x.dev, '18 19.5 8.3', 'plan 3 × 6 h vs. 19.5 h actual');
-  console.log('ok crew app: job list, actual values, finish, report', rep.avgDev + ' %'); }
+  // a crew login (Rolle = Team) reaches the job list and saving through api(), but not the report or the invoices
+  const us = ctx.usersSheet_(); us.appendRow(['handy', 'Team Handy', 'ja', 'geheim123', '', '', '', 'Team']);
+  const cl = ctx.login('handy', 'geheim123'); assert(cl.ok && cl.role === 'team');
+  assert(JSON.parse(JSON.stringify(ctx.api(cl.token, 'api_jobs', []))).jobs.some(y => y.id === id), 'crew sees the jobs');
+  assert.throws(() => ctx.api(cl.token, 'api_jobReport', []), /Keine Berechtigung/, 'no report with prices for the crew');
+  assert.throws(() => ctx.api(cl.token, 'api_companySave', [{}]), /Keine Berechtigung/, 'no bank details for the crew');
+  assert.throws(() => ctx.api(cl.token, 'api_docSend', []), /Keine Berechtigung/, 'no invoice mails for the crew');
+  ctx.CURRENT_ = {user: 'office', name: 'office@test'};
+  console.log('ok crew app: job list, actual values, finish, report', rep.avgDev + ' %', '| crew login limited to the jobs'); }
 
 console.log('ALL OK');
